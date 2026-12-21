@@ -1,0 +1,6 @@
+build/
+.cache/
+*.cpio
+*.cpio.gz
+__pycache__/
+*.pyc

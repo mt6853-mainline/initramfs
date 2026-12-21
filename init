@@ -1,0 +1,230 @@
+#!/bin/busybox sh
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root
+export SHELL=/bin/ash
+export TERM=linux
+export PS1='pecm30 # '
+
+/bin/busybox --install -s /bin
+
+mkdir -p /dev /proc /sys /run /tmp /dev/pts /sys/fs/pstore /sys/kernel/config
+mount -t devtmpfs -o mode=0755,nosuid devtmpfs /dev 2>/dev/null
+[ -c /dev/console ] || /bin/busybox mknod -m 600 /dev/console c 5 1
+exec </dev/console >/dev/console 2>&1
+
+mount -t proc -o nosuid,nodev,noexec proc /proc 2>/dev/null
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys 2>/dev/null
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null
+mount -t devpts -o mode=0620,gid=5,nosuid,noexec devpts /dev/pts 2>/dev/null
+mount -t configfs none /sys/kernel/config 2>/dev/null || true
+mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+
+log()
+{
+	line="[pecm30-init] $*"
+	echo "$line"
+	echo "$line" >> /run/pecm30-init.log
+	printf '%s\n' "$line" >> /dev/pmsg0 2>/dev/null || true
+	printf '<6>%s\n' "$line" > /dev/kmsg 2>/dev/null || true
+}
+
+# The USB gadget serial must be unique per handset.  LK publishes the real
+# serial through the runtime device tree and the kernel command line; use it
+# instead of a literal so two phones never fight over the same identity.
+device_serialno()
+{
+	for node in /sys/firmware/devicetree/base/firmware/android/serialno \
+		    /sys/firmware/devicetree/base/chosen/serialno \
+		    /sys/firmware/devicetree/base/serial-number; do
+		[ -r "$node" ] || continue
+		serial=$(tr -d '\000' < "$node" 2>/dev/null)
+		[ -n "$serial" ] && { echo "$serial"; return; }
+	done
+	sed -n 's/.*androidboot\.serialno=\([^ ]*\).*/\1/p' /proc/cmdline 2>/dev/null
+}
+
+# Wi-Fi NVRAM lives in the nvdata partition (/APCFG/APRDEB/WIFI) and carries
+# this unit's MAC address plus the RF calibration tables.  The gen4m driver
+# keeps polling /lib/firmware/mediatek/mt6853/WIFI for ~120 s after boot, so
+# copying it here is early enough and keeps factory data out of the image.
+bootstrap_nvram()
+{
+	nv_fw=/lib/firmware/mediatek/mt6853/WIFI
+
+	if [ -s "$nv_fw" ]; then
+		log "nvram: blob already shipped in initramfs"
+		return 0
+	fi
+
+	mkdir -p /run/nvdata
+	# The UFS/MMC partitions get sd* names in probe order, so the nvdata
+	# partition is /dev/sda14 on one boot and /dev/sdc14 on the next --
+	# never hardcode one.  Try every block partition; the nvdata partition
+	# is the only ext4 one that carries APCFG/APRDEB/WIFI.
+	for part in /dev/sd*[0-9]* /dev/mmcblk*p* /dev/nvme*n*p*; do
+		[ -b "$part" ] || continue
+		mount -t ext4 -o ro "$part" /run/nvdata 2>/dev/null || continue
+		if [ -s /run/nvdata/APCFG/APRDEB/WIFI ]; then
+			mkdir -p /lib/firmware/mediatek/mt6853
+			cp /run/nvdata/APCFG/APRDEB/WIFI "$nv_fw" 2>/dev/null
+			log "nvram: pulled WIFI from $part ($(wc -c < "$nv_fw" 2>/dev/null) bytes)"
+			umount /run/nvdata 2>/dev/null
+			return 0
+		fi
+		umount /run/nvdata 2>/dev/null
+	done
+
+	log "nvram: no WIFI blob on nvdata; Wi-Fi will use driver defaults"
+	return 1
+}
+bootstrap_nvram
+
+log "initramfs reached (Linux $(uname -r))"
+log "pstore mounted"
+cat /proc/cmdline > /run/cmdline 2>/dev/null
+cat /sys/firmware/fdt > /run/runtime-fdt 2>/dev/null
+mkdir -p /run/pstore
+find /sys/fs/pstore -maxdepth 1 -type f -exec cp {} /run/pstore/ \; 2>/dev/null
+
+[ -w /proc/sys/kernel/hotplug ] && echo /sbin/mdev > /proc/sys/kernel/hotplug
+/sbin/mdev -s
+
+banner="
+=============================================================
+           OPPO A53 5G (PECM30 / MT6853) Mainline Linux      
+=============================================================
+Kernel: $(uname -r) $(uname -v)
+RAM: $(awk '/MemTotal/ {print $2" "$3}' /proc/meminfo 2>/dev/null)
+CPU: $(grep -c '^processor' /proc/cpuinfo 2>/dev/null) cores active
+Cmdline: $(cat /proc/cmdline 2>/dev/null)
+"
+
+echo "$banner"
+# Also print banner to framebuffer console if present
+for tty in /dev/tty0 /dev/tty1; do
+	if [ -c "$tty" ]; then
+		echo "$banner" > "$tty" 2>/dev/null || true
+	fi
+done
+
+# Non-blocking USB Gadget daemon
+setup_usb_gadget()
+{
+	gadget_dir="/sys/kernel/config/usb_gadget/g1"
+	[ -d "/sys/kernel/config/usb_gadget" ] || return 1
+	[ -d "$gadget_dir" ] && return 0
+
+	mkdir -p "$gadget_dir" || return 1
+	cd "$gadget_dir" || return 1
+
+	echo 0x18d1 > idVendor     # Google
+	echo 0x4ee7 > idProduct    # Android composite / Linux Gadget
+	echo 0x0200 > bcdUSB
+	echo 0xef > bDeviceClass
+	echo 0x02 > bDeviceSubClass
+	echo 0x01 > bDeviceProtocol
+
+	mkdir -p strings/0x409
+	echo "Mediatek" > strings/0x409/manufacturer
+	echo "OPPO A53 5G Mainline" > strings/0x409/product
+	serial=$(device_serialno)
+	if [ -z "$serial" ]; then
+		serial="PECM30-$(cat /proc/sys/kernel/random/boot_id)"
+		log "LK serial unavailable; using temporary boot identity"
+	fi
+	echo "$serial" > strings/0x409/serialnumber
+	log "USB gadget serial: $serial"
+
+	# Create ACM serial function
+	mkdir -p functions/acm.usb0 2>/dev/null || true
+
+	# Create ECM network function
+	mkdir -p functions/ecm.usb0 2>/dev/null || true
+
+	# Configuration
+	mkdir -p configs/c.1/strings/0x409
+	echo "ACM+ECM" > configs/c.1/strings/0x409/configuration
+	echo 0x80 > configs/c.1/bmAttributes 2>/dev/null || true
+	echo 500 > configs/c.1/MaxPower
+
+	[ -d functions/acm.usb0 ] && ln -s functions/acm.usb0 configs/c.1/
+	[ -d functions/ecm.usb0 ] && ln -s functions/ecm.usb0 configs/c.1/
+
+	udc=$(ls /sys/class/udc 2>/dev/null | head -n1)
+	log "Available UDC: '$udc'"
+	if [ -n "$udc" ]; then
+		echo "$udc" > UDC 2>&1 || log "binding to UDC $udc failed: $?"
+		log "USB gadget bound to $udc"
+
+		# Configure network interface
+		if ip link show usb0 >/dev/null 2>&1; then
+			ip addr add 192.168.42.1/24 dev usb0 2>/dev/null || true
+			ip link set usb0 up 2>/dev/null || true
+			log "USB network configured on usb0: 192.168.42.1"
+			# Spawn TCP shell daemon on port 23
+			/bin/tcpshell 23 &
+		fi
+
+		# Spawn serial getty/shell on /dev/ttyGS0
+		(
+			for i in $(seq 1 30); do
+				if [ -c /dev/ttyGS0 ]; then
+					log "Starting getty on USB serial /dev/ttyGS0"
+					while :; do
+						/sbin/getty -L -n -l /bin/ash 115200 ttyGS0 vt100
+						sleep 1
+					done
+					break
+				fi
+				sleep 0.2
+			done
+		) &
+	fi
+}
+
+# Set up USB gadget
+if [ -d /sys/class/udc ] && [ -n "$(ls /sys/class/udc 2>/dev/null)" ]; then
+	setup_usb_gadget
+else
+	(
+		while :; do
+			if [ -d /sys/class/udc ] && [ -n "$(ls /sys/class/udc 2>/dev/null)" ]; then
+				setup_usb_gadget && break
+			fi
+			sleep 1
+		done
+	) &
+fi
+
+# Also spawn shell on /dev/tty1 (screen console) in background if available
+if [ -c /dev/tty1 ]; then
+	(
+		while :; do
+			setsid /bin/cttyhack /bin/ash -il < /dev/tty1 > /dev/tty1 2>&1
+			sleep 1
+		done
+	) &
+fi
+
+log "=== USB Controller & PHY Diagnostic ==="
+log "UDC entries: '$(ls -m /sys/class/udc 2>/dev/null)'"
+dmesg | grep -i -E "mtu|phy|usb|gadget" | tail -n 12 | while read -r line; do
+	log "kmsg: $line"
+done
+
+log "=== CONNSYS & Bluetooth Diagnostic ==="
+log "deferred devices: '$(cat /sys/kernel/debug/devices_deferred 2>/dev/null | tr '\n' '; ')'"
+log "rfkill: '$(rfkill list 2>/dev/null | tr '\n' ' ')'"
+log "bluetooth devices: '$(ls -m /sys/class/bluetooth 2>/dev/null)'"
+log "network interfaces: '$(ip -br link 2>/dev/null | tr '\n' '; ')'"
+dmesg | grep -i -E "consys|bluetooth|hci|btmtk|wmt|1100c000|wlan" | while read -r line; do
+	log "kmsg: $line"
+done
+
+log "starting main rescue shell on console"
+while :; do
+	setsid /bin/cttyhack /bin/ash -il
+	sleep 1
+done
