@@ -100,6 +100,8 @@ setup_usb_gadget() {
 		[ -z "$serial" ] && serial="RMX2111-MAINLINE"
 		echo "$serial" > strings/0x409/serialnumber
 		mkdir -p functions/acm.usb0 functions/ecm.usb0
+		echo "02:11:22:33:44:66" > functions/ecm.usb0/host_addr 2>/dev/null || true
+		echo "02:11:22:33:44:65" > functions/ecm.usb0/dev_addr 2>/dev/null || true
 		mkdir -p configs/c.1/strings/0x409
 		echo "ACM+ECM" > configs/c.1/strings/0x409/configuration
 		echo 0x80 > configs/c.1/bmAttributes 2>/dev/null || true
