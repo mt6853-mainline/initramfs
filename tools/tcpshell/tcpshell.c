@@ -41,21 +41,18 @@ static int
 open_pty(int *master, int *slave)
 {
     struct winsize size = { .ws_row = 24, .ws_col = 80 };
-    char *name;
+    char name[64];
     int master_fd;
+    unsigned int ptn = 0;
 
-    master_fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    master_fd = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (master_fd < 0)
         return -1;
-    if (grantpt(master_fd) < 0 || unlockpt(master_fd) < 0) {
+    if (unlockpt(master_fd) < 0 || ioctl(master_fd, TIOCGPTN, &ptn) < 0) {
         close(master_fd);
         return -1;
     }
-    name = ptsname(master_fd);
-    if (!name) {
-        close(master_fd);
-        return -1;
-    }
+    snprintf(name, sizeof(name), "/dev/pts/%u", ptn);
     *slave = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (*slave < 0) {
         close(master_fd);
