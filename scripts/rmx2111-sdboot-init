@@ -1,0 +1,200 @@
+#!/bin/busybox sh
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root
+export SHELL=/bin/sh
+export TERM=linux
+export PS1='rmx2111 # '
+
+/bin/busybox --install -s /bin
+
+mkdir -p /dev /proc /sys /run /tmp /dev/pts /sys/fs/pstore /sys/kernel/config /mnt/sd /newroot
+mount -t devtmpfs -o mode=0755,nosuid devtmpfs /dev 2>/dev/null
+[ -c /dev/console ] || /bin/busybox mknod -m 600 /dev/console c 5 1
+exec </dev/console >/dev/console 2>&1
+
+mount -t proc -o nosuid,nodev,noexec proc /proc 2>/dev/null
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys 2>/dev/null
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null
+mount -t devpts -o mode=0620,gid=5,nosuid,noexec devpts /dev/pts 2>/dev/null
+mount -t configfs none /sys/kernel/config 2>/dev/null || true
+
+log() {
+	line="[rmx2111-sdboot] $*"
+	echo "$line"
+	printf '<6>%s\n' "$line" > /dev/kmsg 2>/dev/null || true
+	[ -c /dev/tty0 ] && echo "$line" > /dev/tty0 2>/dev/null || true
+}
+
+device_serialno() {
+	for node in /sys/firmware/devicetree/base/firmware/android/serialno \
+		    /sys/firmware/devicetree/base/chosen/serialno \
+		    /sys/firmware/devicetree/base/serial-number; do
+		[ -r "$node" ] || continue
+		serial=$(tr -d '\000' < "$node" 2>/dev/null)
+		[ -n "$serial" ] && { echo "$serial"; return; }
+	done
+	sed -n 's/.*androidboot\.serialno=\([^ ]*\).*/\1/p' /proc/cmdline 2>/dev/null
+}
+
+bootstrap_nvram() {
+	nv_fw=/lib/firmware/mediatek/mt6853/WIFI
+	[ -s "$nv_fw" ] && return 0
+	mkdir -p /run/nvdata
+	for part in /dev/sd*[0-9]* /dev/mmcblk*p*; do
+		[ -b "$part" ] || continue
+		mount -t ext4 -o ro "$part" /run/nvdata 2>/dev/null || continue
+		if [ -s /run/nvdata/APCFG/APRDEB/WIFI ]; then
+			mkdir -p /lib/firmware/mediatek/mt6853
+			cp /run/nvdata/APCFG/APRDEB/WIFI "$nv_fw" 2>/dev/null
+			log "nvram: pulled WIFI from $part"
+			umount /run/nvdata 2>/dev/null
+			return 0
+		fi
+		umount /run/nvdata 2>/dev/null
+	done
+	return 1
+}
+
+setup_usb_gadget() {
+	gadget_dir="/sys/kernel/config/usb_gadget/g1"
+	[ -d "/sys/kernel/config/usb_gadget" ] || return 1
+	[ -d "$gadget_dir" ] && return 0
+	mkdir -p "$gadget_dir" || return 1
+	(
+		cd "$gadget_dir" || exit 1
+		echo 0x18d1 > idVendor
+		echo 0x4ee7 > idProduct
+		echo 0x0200 > bcdUSB
+		echo 0xef > bDeviceClass
+		echo 0x02 > bDeviceSubClass
+		echo 0x01 > bDeviceProtocol
+		mkdir -p strings/0x409
+		echo "realme" > strings/0x409/manufacturer
+		echo "RMX2111 Mainline Linux 7.3" > strings/0x409/product
+		serial=$(device_serialno)
+		[ -z "$serial" ] && serial="RMX2111-MAINLINE"
+		echo "$serial" > strings/0x409/serialnumber
+		mkdir -p functions/acm.usb0 functions/ecm.usb0
+		mkdir -p configs/c.1/strings/0x409
+		echo "ACM+ECM" > configs/c.1/strings/0x409/configuration
+		echo 0x80 > configs/c.1/bmAttributes 2>/dev/null || true
+		echo 500 > configs/c.1/MaxPower
+		ln -s functions/acm.usb0 configs/c.1/
+		ln -s functions/ecm.usb0 configs/c.1/
+		udc=$(ls /sys/class/udc 2>/dev/null | head -n1)
+		[ -n "$udc" ] && echo "$udc" > UDC 2>&1
+	)
+}
+
+log "RMX2111 Mainline Linux $(uname -r) SD-boot starting..."
+bootstrap_nvram
+setup_usb_gadget
+
+# Make mainline backlight writable by video group
+for bl in /sys/class/backlight/*/brightness; do
+	[ -e "$bl" ] && chmod 0666 "$bl" 2>/dev/null || true
+done
+
+# Activate MT6631 Wi-Fi in background if tool exists
+if [ -x /usr/bin/pecm30-wlan ]; then
+	/usr/bin/pecm30-wlan >/dev/null 2>&1 &
+fi
+
+# Wait up to 8s for SD card partition /dev/mmcblk1p1
+SD_DEV=""
+i=0
+while [ $i -lt 40 ]; do
+	for cand in /dev/mmcblk1p1 /dev/mmcblk0p1; do
+		if [ -b "$cand" ]; then
+			SD_DEV="$cand"
+			break
+		fi
+	done
+	[ -n "$SD_DEV" ] && break
+	usleep 200000
+	i=$((i + 1))
+done
+
+try_sdboot() {
+	[ -n "$SD_DEV" ] || { log "SD card not found"; return 1; }
+	log "Found SD partition: $SD_DEV"
+	mount -t vfat -o rw,utf8 "$SD_DEV" /mnt/sd 2>/dev/null || \
+		mount -t vfat -o rw "$SD_DEV" /mnt/sd 2>/dev/null || {
+			log "Failed to mount $SD_DEV (vfat)"
+			return 1
+		}
+
+	IMG=""
+	for cand in /mnt/sd/rootfs.ext4 /mnt/sd/debian.ext4 /mnt/sd/alpine.ext4; do
+		if [ -f "$cand" ]; then
+			IMG="$cand"
+			break
+		fi
+	done
+	[ -n "$IMG" ] || { log "No rootfs.ext4 found on $SD_DEV"; return 1; }
+	log "Mounting $IMG ..."
+
+	[ -b /dev/loop0 ] || mknod /dev/loop0 b 7 0
+	losetup /dev/loop0 "$IMG" || { log "losetup failed"; return 1; }
+	mount -t ext4 -o rw,noatime /dev/loop0 /newroot || {
+		log "mount ext4 failed"
+		losetup -d /dev/loop0 2>/dev/null
+		return 1
+	}
+
+	# Sync mainline 7.3 firmware (including factory WIFI NVRAM + JDI touch FW) into rootfs
+	mkdir -p /newroot/lib/firmware/mediatek/mt6853 /newroot/lib/firmware/tp/20611 /newroot/mnt/sd
+	cp -f /lib/firmware/mediatek/mt6853/* /newroot/lib/firmware/mediatek/mt6853/ 2>/dev/null || true
+	cp -f /lib/firmware/tp/20611/* /newroot/lib/firmware/tp/20611/ 2>/dev/null || true
+	[ -x /usr/bin/pecm30-wlan ] && cp -f /usr/bin/pecm30-wlan /newroot/usr/local/bin/pecm30-wlan 2>/dev/null || true
+
+	INIT_BIN=""
+	for cand in /init /sbin/init; do
+		if [ -x "/newroot$cand" ]; then
+			INIT_BIN="$cand"
+			break
+		fi
+	done
+	[ -n "$INIT_BIN" ] || { log "No /init or /sbin/init in $IMG"; return 1; }
+
+	log "Switching root to $IMG ($INIT_BIN)!"
+
+	# Move mounts into /newroot so loop backing (/mnt/sd) and USB gadget survive switch_root
+	mount --move /mnt/sd /newroot/mnt/sd 2>/dev/null || true
+	mount --move /dev /newroot/dev 2>/dev/null || true
+	mount --move /proc /newroot/proc 2>/dev/null || true
+	mount --move /sys /newroot/sys 2>/dev/null || true
+
+	cat > /newroot/tmp/mainline-enter.sh << "ENTEOF"
+#!/bin/sh
+(
+	while true; do
+		if [ -c /dev/ttyGS0 ]; then
+			/bin/busybox getty -L -n -l /bin/sh 115200 /dev/ttyGS0 2>/dev/null || /sbin/agetty -L -a root 115200 ttyGS0 linux 2>/dev/null
+		fi
+		sleep 1
+	done
+) &
+exec /init
+ENTEOF
+	chmod +x /newroot/tmp/mainline-enter.sh
+	exec /bin/busybox switch_root /newroot /tmp/mainline-enter.sh
+	log "switch_root failed!"
+	return 1
+}
+
+try_sdboot
+
+# Fallback rescue shell if SD-boot fails
+log "Falling back to rescue shell..."
+ip link set lo up 2>/dev/null || true
+if [ -e /sys/class/net/usb0 ]; then
+	ip link set usb0 up 2>/dev/null || true
+	ip addr add 192.168.42.1/24 dev usb0 2>/dev/null || true
+fi
+while true; do
+	[ -c /dev/ttyGS0 ] && /bin/getty -L -n -l /bin/sh 115200 /dev/ttyGS0 2>/dev/null
+	sleep 1
+done
