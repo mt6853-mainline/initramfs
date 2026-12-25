@@ -57,6 +57,29 @@ bootstrap_nvram() {
 	return 1
 }
 
+bootstrap_bt_addr() {
+	bt_fw=/lib/firmware/mediatek/mt6853/BT_Addr
+	[ -s "$bt_fw" ] && return 0
+	proinfo=""
+	if [ -b /dev/disk/by-partlabel/proinfo ]; then
+		proinfo=/dev/disk/by-partlabel/proinfo
+	else
+		for u in /sys/block/sd*/sd*/uevent; do
+			[ -r "$u" ] || continue
+			if grep -q '^PARTNAME=proinfo$' "$u" 2>/dev/null; then
+				devname=$(sed -n 's/^DEVNAME=//p' "$u" | head -n1)
+				[ -b "/dev/$devname" ] && { proinfo="/dev/$devname"; break; }
+			fi
+		done
+	fi
+	[ -n "$proinfo" ] || return 1
+	mkdir -p /lib/firmware/mediatek/mt6853
+	dd if="$proinfo" of="$bt_fw" bs=1 skip=104 count=6 2>/dev/null || return 1
+	chmod 0644 "$bt_fw" 2>/dev/null || true
+	log "bt: pulled BT_Addr from $proinfo"
+	return 0
+}
+
 setup_usb_gadget() {
 	gadget_dir="/sys/kernel/config/usb_gadget/g1"
 	[ -d "/sys/kernel/config/usb_gadget" ] || return 1
@@ -90,6 +113,7 @@ setup_usb_gadget() {
 
 log "RMX2111 Mainline Linux $(uname -r) SD-boot starting..."
 bootstrap_nvram
+bootstrap_bt_addr
 setup_usb_gadget
 
 # Make mainline backlight writable by video group
